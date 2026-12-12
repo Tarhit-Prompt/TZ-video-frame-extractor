@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TZ Video to Image Extractor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark">
+          <img src="assets/icons/logo.svg" alt="" class="icon" />
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">TZ Video to Image Extractor</span>
+          <span class="brand-sub">Frame-accurate local cache engine</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <span id="cacheStatusBadge" class="badge" title="Browser IndexedDB cache status">
+          <span id="cacheDot" class="status-dot"></span>
+          <span id="cacheStatusText">Cache Empty</span>
+        </span>
+        <button id="btnNotifyPerm" class="btn btn-icon" type="button" title="Enable Notifications" aria-label="Notifications">
+          <img src="assets/icons/bell.svg" alt="" class="icon" />
+        </button>
+        <button id="btnOpenSettings" class="btn btn-icon" type="button" title="Settings" aria-label="Settings">
+          <img src="assets/icons/settings.svg" alt="" class="icon" />
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="notifyBanner" class="notify-banner hidden" role="region" aria-label="Notification permission">
+    <div class="notify-banner-inner">
+      <div class="notify-banner-msg">
+        <img src="assets/icons/bell.svg" alt="" class="icon icon-sm" />
+        <span>Enable notifications to get alerted when background frame extraction finishes.</span>
+      </div>
+      <div class="notify-banner-actions">
+        <button id="btnAllowNotify" class="btn btn-primary btn-sm" type="button">Enable</button>
+        <button id="btnDismissNotify" class="btn btn-sm" type="button">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <main class="workspace">
+    <!-- Section 1: Source Video & Metadata -->
+    <section id="panelSource" class="section-panel panel-source mobile-active" aria-label="Source Video">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">
+            <img src="assets/icons/upload.svg" alt="" class="icon" />
+            <span>Source Video</span>
+          </h2>
+          <button id="btnReplaceVideo" class="btn btn-sm hidden" type="button">Replace</button>
+        </div>
+
+        <input id="videoFileInput" type="file" accept="video/*" class="hidden" />
+        <input id="videoGalleryInput" type="file" accept="video/*" class="hidden" />
+        <input id="videoFileManagerInput" type="file" accept=".mp4,.webm,.mov,.mkv,.avi,.m4v,.3gp,video/*,application/octet-stream" class="hidden" />
+
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload video file">
+          <div class="dropzone-icon-wrap">
+            <img src="assets/icons/film.svg" alt="" class="icon icon-lg" />
+          </div>
+          <div class="dropzone-title">Drop video here or tap to browse</div>
+          <div class="dropzone-hint">MP4, WebM, MOV, MKV — stored locally in browser cache</div>
+        </div>
+
+        <div id="mobileSourceActions" class="mobile-source-actions">
+          <button id="btnOpenGallery" class="btn" type="button">
+            <img src="assets/icons/image.svg" alt="" class="icon icon-sm" />
+            <span>Open from Gallery</span>
+          </button>
+          <button id="btnOpenFileManager" class="btn" type="button">
+            <img src="assets/icons/folder.svg" alt="" class="icon icon-sm" />
+            <span>Open from File Manager</span>
+          </button>
+        </div>
+
+        <div id="videoStage" class="video-stage hidden">
+          <div class="video-player-wrap">
+            <video id="sourceVideo" class="video-player" controls playsinline preload="metadata"></video>
+          </div>
+
+          <div class="meta-grid" aria-label="Video metadata">
+            <div class="meta-item">
+              <span class="meta-label">File Name</span>
+              <span id="metaName" class="meta-value">-</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Resolution</span>
+              <span id="metaResolution" class="meta-value">-</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Duration</span>
+              <span id="metaDuration" class="meta-value">-</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Detected FPS</span>
+              <span id="metaSourceFps" class="meta-value">-</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Est. Bitrate</span>
+              <span id="metaBitrate" class="meta-value">-</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">File Size</span>
+              <span id="metaSize" class="meta-value">-</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">
+            <img src="assets/icons/sliders.svg" alt="" class="icon" />
+            <span>Extraction Settings</span>
+          </h2>
+          <button id="btnMoreSettings" class="btn btn-sm" type="button">Advanced</button>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>Frame Rate (FPS)</span>
+            <span id="fpsLabel" class="meta-value">30 FPS</span>
+          </div>
+          <div class="segmented-row" role="group" aria-label="FPS Presets">
+            <button type="button" class="seg-btn fps-preset" data-fps="24">24</button>
+            <button type="button" class="seg-btn fps-preset active" data-fps="30">30</button>
+            <button type="button" class="seg-btn fps-preset" data-fps="60">60</button>
+            <button type="button" class="seg-btn fps-preset" data-fps="custom">Custom</button>
+          </div>
+          <div id="customFpsWrap" class="input-row hidden">
+            <input id="customFpsInput" type="number" class="input-field" min="0.1" step="any" placeholder="Enter custom FPS (e.g. 12, 29.97, 120)" />
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="control-label">
+            <span>Output Image Format</span>
+          </div>
+          <div class="segmented-row segmented-3" role="group" aria-label="Output Format">
+            <button type="button" class="seg-btn fmt-btn active" data-format="image/png" data-ext="png">PNG</button>
+            <button type="button" class="seg-btn fmt-btn" data-format="image/jpeg" data-ext="jpg">JPG</button>
+            <button type="button" class="seg-btn fmt-btn" data-format="image/webp" data-ext="webp">WebP</button>
+          </div>
+        </div>
+
+        <div class="estimate-bar">
+          <span>Estimated Output</span>
+          <strong id="estimatedFrames">0 frames (TZ_0001.png...)</strong>
+        </div>
+
+        <div class="action-stack">
+          <button id="btnStartExtract" class="btn btn-primary" type="button" disabled>
+            <img src="assets/icons/zap.svg" alt="" class="icon" />
+            <span>Start Extraction</span>
+          </button>
+          <button id="btnCancelExtract" class="btn btn-danger hidden" type="button">
+            <img src="assets/icons/x.svg" alt="" class="icon" />
+            <span>Stop Extraction</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- Section 3: Progress, Export & Frame Gallery -->
+    <section id="panelGallery" class="section-panel panel-gallery" aria-label="Extraction Output">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">
+            <img src="assets/icons/archive.svg" alt="" class="icon" />
+            <span>Extraction Progress &amp; Export</span>
+          </h2>
+          <span id="extractStateBadge" class="badge">Idle</span>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-stats">
+            <span id="progressPct" class="progress-pct">0%</span>
+            <span id="progressCount" class="progress-detail">0 / 0 frames</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="progressFill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="gallery-toolbar">
+          <span id="zipInfoText" class="setting-desc">Extract frames to build a ZIP archive (TZ_0001, TZ_0002...)</span>
+          <button id="btnDownloadZip" class="btn btn-primary" type="button" disabled>
+            <img src="assets/icons/download.svg" alt="" class="icon" />
+            <span>Download ZIP</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">
+            <img src="assets/icons/image.svg" alt="" class="icon" />
+            <span>Extracted Frames</span>
+          </h2>
+          <span id="galleryCountBadge" class="badge">0 items</span>
+        </div>
+
+        <div id="galleryEmpty" class="gallery-empty">
+          <img src="assets/icons/image.svg" alt="" class="icon icon-lg icon-muted" />
+          <span>No frames extracted yet. Upload a video and start extraction.</span>
+        </div>
+
+        <div id="galleryGrid" class="gallery-grid hidden"></div>
+
+        <div id="paginationBar" class="pagination hidden">
+          <button id="btnPrevPage" class="btn btn-sm" type="button">
+            <img src="assets/icons/chevron-left.svg" alt="" class="icon icon-sm" />
+            <span>Prev</span>
+          </button>
+          <span id="pageInfo" class="page-info">Page 1 of 1</span>
+          <button id="btnNextPage" class="btn btn-sm" type="button">
+            <span>Next</span>
+            <img src="assets/icons/chevron-right.svg" alt="" class="icon icon-sm" />
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-nav" aria-label="Section Navigation">
+    <button type="button" class="mobile-nav-btn active" data-section="panelSource">
+      <img src="assets/icons/film.svg" alt="" class="icon" />
+      <span>Source</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" data-section="panelGallery">
+      <img src="assets/icons/image.svg" alt="" class="icon" />
+      <span>Gallery</span>
+    </button>
+  </nav>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="settingsTitle" class="modal-title">
+          <img src="assets/icons/settings.svg" alt="" class="icon" />
+          <span>Advanced Settings</span>
+        </h3>
+        <button id="btnCloseSettings" class="btn btn-icon btn-sm" type="button" aria-label="Close settings">
+          <img src="assets/icons/x.svg" alt="" class="icon" />
+        </button>
+      </div>
+
+      <div class="setting-row">
+        <div class="control-label">
+          <span>JPG / WebP Quality</span>
+          <span id="qualityValueLabel" class="meta-value">100%</span>
+        </div>
+        <input id="qualitySlider" type="range" min="0.1" max="1" step="0.02" value="1" />
+        <span class="setting-desc">Applies to JPG and WebP exports. PNG is always lossless.</span>
+      </div>
+
+      <div class="setting-row">
+        <div class="control-label">
+          <span>Filename Prefix</span>
+        </div>
+        <input id="prefixInput" type="text" class="input-field" value="TZ_" maxlength="24" />
+        <span class="setting-desc">Frames are named sequentially: TZ_0001, TZ_0002, TZ_0003...</span>
+      </div>
+
+      <div class="setting-row">
+        <div class="control-label">
+          <span>Minimum Zero Padding Digits</span>
+        </div>
+        <input id="paddingInput" type="number" class="input-field" min="1" max="8" value="4" />
+      </div>
+
+      <div class="setting-row-inline">
+        <div>
+          <div class="control-label"><span>Completion Notifications</span></div>
+          <div class="setting-desc">Notify when background extraction finishes</div>
+        </div>
+        <label class="switch">
+          <input id="toggleNotify" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row-inline">
+        <div>
+          <div class="control-label"><span>Browser Cache Storage</span></div>
+          <div id="cacheDetailDesc" class="setting-desc">Stores uploaded video locally for reliable background runs</div>
+        </div>
+        <button id="btnClearCache" class="btn btn-danger btn-sm" type="button">
+          <img src="assets/icons/trash.svg" alt="" class="icon icon-sm" />
+          <span>Clear</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frame Preview Lightbox -->
+  <div id="lightboxModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Frame preview">
+    <div class="modal-dialog" style="max-width: 760px;">
+      <div class="modal-header">
+        <h3 id="lightboxTitle" class="modal-title">TZ_0001.png</h3>
+        <div class="header-actions">
+          <button id="btnLightboxDownload" class="btn btn-primary btn-sm" type="button">
+            <img src="assets/icons/download.svg" alt="" class="icon icon-sm" />
+            <span>Save Frame</span>
+          </button>
+          <button id="btnCloseLightbox" class="btn btn-icon btn-sm" type="button" aria-label="Close preview">
+            <img src="assets/icons/x.svg" alt="" class="icon" />
+          </button>
+        </div>
+      </div>
+      <img id="lightboxImg" src="" alt="Extracted frame preview" style="width:100%; border-radius: 10px; background:#000; max-height:70dvh; object-fit:contain;" />
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+</body>
+</html>
