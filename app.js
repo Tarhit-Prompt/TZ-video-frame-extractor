@@ -548,7 +548,7 @@
     el.galleryGrid.appendChild(frag);
   }
 
-  // Core Frame-by-Frame Extractor (Ultra-Fast Parallel Multi-Decoder Pool)
+  // Core Frame-by-Frame Extractor (Parallel Multi-Decoder + Zero-Black-Frame Bitmap Guard + EMA ETA)
   async function startExtraction() {
     if (!state.videoFile || state.isExtracting) return;
     if (!Number.isFinite(state.targetFps) || state.targetFps <= 0) {
@@ -585,7 +585,6 @@
       }
     }
 
-    // Use 3 parallel decoders on mobile, up to 4 on desktop for max speed without decoder exhaustion
     const hw = navigator.hardwareConcurrency || 4;
     const maxPool = window.innerWidth < 900 ? 3 : 4;
     const poolSize = totalFrames < 8 ? 1 : Math.min(maxPool, Math.max(2, Math.floor(hw / 2)));
@@ -593,6 +592,25 @@
     const results = new Array(totalFrames);
     let completed = 0;
     const startTimeMs = performance.now();
+    let lastTickMs = startTimeMs;
+    let emaFrameMs = 0;
+
+    // Thumbnail dimensions to keep mobile GPU/RAM light and prevent black/white screen crashes
+    const thumbW = Math.min(360, width);
+    const thumbH = Math.max(1, Math.round((height / width) * thumbW));
+
+    const waitUntilVisible = () => {
+      if (!document.hidden) return Promise.resolve();
+      return new Promise((resolve) => {
+        const onVis = () => {
+          if (!document.hidden) {
+            document.removeEventListener("visibilitychange", onVis);
+            resolve();
+          }
+        };
+        document.addEventListener("visibilitychange", onVis);
+      });
+    };
 
     const makeCanvasEncoder = () => {
       const useOffscreen = typeof OffscreenCanvas !== "undefined";
@@ -604,12 +622,39 @@
       const ctx = canvas.getContext("2d", { alpha: state.format === "image/png" });
       const quality = state.format === "image/png" ? undefined : state.quality;
 
-      return (videoEl) => {
-        ctx.drawImage(videoEl, 0, 0, width, height);
-        if (useOffscreen && typeof canvas.convertToBlob === "function") {
-          return canvas.convertToBlob({ type: state.format, quality });
+      const tCanvas = useOffscreen ? new OffscreenCanvas(thumbW, thumbH) : document.createElement("canvas");
+      if (!useOffscreen) {
+        tCanvas.width = thumbW;
+        tCanvas.height = thumbH;
+      }
+      const tCtx = tCanvas.getContext("2d", { alpha: false });
+
+      const toBlobSafe = (c, type, q) => {
+        if (useOffscreen && typeof c.convertToBlob === "function") {
+          return c.convertToBlob({ type, quality: q });
         }
-        return new Promise((resolve) => canvas.toBlob((b) => resolve(b), state.format, quality));
+        return new Promise((resolve) => c.toBlob((b) => resolve(b), type, q));
+      };
+
+      return async (videoEl) => {
+        // createImageBitmap guarantees decoded video frame; rejects if GPU surface is suspended
+        let bitmap = null;
+        if (typeof createImageBitmap === "function") {
+          bitmap = await createImageBitmap(videoEl);
+          ctx.drawImage(bitmap, 0, 0, width, height);
+          tCtx.drawImage(bitmap, 0, 0, thumbW, thumbH);
+          bitmap.close();
+        } else {
+          if (videoEl.readyState < 2) throw new Error("Frame not ready");
+          ctx.drawImage(videoEl, 0, 0, width, height);
+          tCtx.drawImage(videoEl, 0, 0, thumbW, thumbH);
+        }
+
+        const [blob, thumbBlob] = await Promise.all([
+          toBlobSafe(canvas, state.format, quality),
+          toBlobSafe(tCanvas, "image/jpeg", 0.75),
+        ]);
+        return { blob, thumbBlob };
       };
     };
 
@@ -649,7 +694,7 @@
             v.removeEventListener("seeked", onSeeked);
             resolve();
           }
-        }, 2000);
+        }, 3000);
         const onSeeked = () => {
           if (!settled) {
             settled = true;
@@ -673,19 +718,46 @@
       try {
         for (let i = startIdx; i < endIdx; i++) {
           if (state.cancelRequested) break;
-          await seekVideo(v, i / fps);
-          if (state.cancelRequested) break;
-          const blob = await encodeFrame(v);
-          if (blob) {
-            results[i] = { name: formatFrameName(i), blob };
+
+          let captured = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            if (state.cancelRequested) break;
+            await seekVideo(v, i / fps);
+            try {
+              captured = await encodeFrame(v);
+              if (captured && captured.blob) break;
+            } catch {
+              // If browser suspended GPU decoding while minimized, wait until visible and retry
+              if (document.hidden) {
+                if (el.progressEta) el.progressEta.textContent = "Paused in background — resuming on return";
+                await waitUntilVisible();
+              }
+            }
           }
+
+          if (state.cancelRequested) break;
+
+          if (captured && captured.blob) {
+            results[i] = {
+              name: formatFrameName(i),
+              blob: captured.blob,
+              thumbBlob: captured.thumbBlob || captured.blob,
+            };
+          }
+
           completed += 1;
+          const now = performance.now();
+          const dt = now - lastTickMs;
+          lastTickMs = now;
+          // Ignore long backgrounded gaps from EMA calculation so ETA stays accurate
+          if (dt > 0 && dt < 2500) {
+            emaFrameMs = emaFrameMs === 0 ? dt : emaFrameMs * 0.85 + dt * 0.15;
+          }
+
           const pct = Math.min(100, Math.round((completed / totalFrames) * 100));
-          const elapsedSec = (performance.now() - startTimeMs) / 1000;
           let etaStr = "Est. time: calculating...";
-          if (completed >= 3 && elapsedSec > 0.15) {
-            const rate = completed / elapsedSec;
-            const remSec = (totalFrames - completed) / rate;
+          if (completed >= 4 && emaFrameMs > 0) {
+            const remSec = ((totalFrames - completed) * emaFrameMs) / 1000;
             etaStr = `Est. remaining: ${formatEta(remSec)}`;
           }
           scheduleProgressUI(pct, completed, totalFrames, etaStr);
@@ -696,7 +768,6 @@
       }
     };
 
-    // Split frames into contiguous chunks for parallel decoders
     const chunkSize = Math.ceil(totalFrames / poolSize);
     const tasks = [];
     for (let w = 0; w < poolSize; w++) {
@@ -712,12 +783,11 @@
       state.wakeLock = null;
     }
 
-    // Build final ordered frames & ZIP entries once extraction finishes
     for (let i = 0; i < totalFrames; i++) {
       const item = results[i];
       if (item && item.blob) {
-        const url = URL.createObjectURL(item.blob);
-        state.frames.push({ name: item.name, blob: item.blob, url });
+        const thumbUrl = URL.createObjectURL(item.thumbBlob);
+        state.frames.push({ name: item.name, blob: item.blob, url: thumbUrl });
         if (state.zipInstance) {
           state.zipInstance.file(item.name, item.blob);
         }
@@ -729,7 +799,6 @@
     el.btnStartExtract.disabled = false;
     el.btnCancelExtract.classList.add("hidden");
 
-    // Render gallery ONLY after extraction completes
     renderGallery(true);
 
     if (state.cancelRequested) {
@@ -1012,12 +1081,19 @@
     });
   }
 
+  let activeLightboxUrl = null;
+
   function openLightbox(idx) {
     const frame = state.frames[idx];
     if (!frame) return;
+    if (activeLightboxUrl) {
+      URL.revokeObjectURL(activeLightboxUrl);
+      activeLightboxUrl = null;
+    }
     state.lightboxIndex = idx;
     el.lightboxTitle.textContent = frame.name;
-    el.lightboxImg.src = frame.url;
+    activeLightboxUrl = URL.createObjectURL(frame.blob);
+    el.lightboxImg.src = activeLightboxUrl;
     el.lightboxModal.classList.remove("hidden");
     if (history.state?.modal !== "lightbox") {
       pushNavState({ section: currentMobileSection, modal: "lightbox" });
@@ -1027,12 +1103,14 @@
   function downloadSingleFrame(idx) {
     const frame = state.frames[idx];
     if (!frame) return;
+    const fullUrl = URL.createObjectURL(frame.blob);
     const a = document.createElement("a");
-    a.href = frame.url;
+    a.href = fullUrl;
     a.download = frame.name;
     document.body.appendChild(a);
     a.click();
     a.remove();
+    setTimeout(() => URL.revokeObjectURL(fullUrl), 4000);
   }
 
   async function init() {
