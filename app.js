@@ -59,6 +59,17 @@
       : `${String(mins).padStart(2, "0")}:${secs}`;
   }
 
+
+  function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "--";
+    if (seconds < 1) return "< 1s";
+    const s = Math.ceil(seconds);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
+  }
+
   function showToast(message) {
     if (!el.toastContainer) return;
     while (el.toastContainer.children.length >= 2) {
@@ -434,16 +445,20 @@
     el.estimatedFrames.textContent = `${total.toLocaleString()} frames (${formatFrameName(0)} - ${formatFrameName(total - 1)})`;
   }
 
-  function scheduleProgressUI(pct, index, total) {
+  function scheduleProgressUI(pct, index, total, etaText) {
     state.pendingPct = pct;
     state.pendingIndex = index;
     state.pendingTotal = total;
+    state.pendingEta = etaText;
     if (state.rafPending) return;
     state.rafPending = true;
     requestAnimationFrame(() => {
       state.rafPending = false;
       el.progressPct.textContent = `${state.pendingPct}%`;
       el.progressCount.textContent = `${state.pendingIndex.toLocaleString()} / ${state.pendingTotal.toLocaleString()} frames`;
+      if (el.progressEta && state.pendingEta !== undefined) {
+        el.progressEta.textContent = state.pendingEta;
+      }
       el.progressFill.style.transform = `scaleX(${state.pendingPct / 100})`;
       el.progressTrack.setAttribute("aria-valuenow", String(state.pendingPct));
     });
@@ -460,6 +475,7 @@
     el.btnDownloadZip.disabled = true;
     el.progressPct.textContent = "0%";
     el.progressCount.textContent = "0 / 0 frames";
+    if (el.progressEta) el.progressEta.textContent = "Est. time: --";
     el.progressFill.style.transform = "scaleX(0)";
     el.progressTrack.setAttribute("aria-valuenow", "0");
     el.extractStateBadge.textContent = "Idle";
@@ -532,7 +548,7 @@
     el.galleryGrid.appendChild(frag);
   }
 
-  // Core Frame-by-Frame Extractor (Background-Safe via Web Worker)
+  // Core Frame-by-Frame Extractor (Ultra-Fast Parallel Multi-Decoder Pool)
   async function startExtraction() {
     if (!state.videoFile || state.isExtracting) return;
     if (!Number.isFinite(state.targetFps) || state.targetFps <= 0) {
@@ -545,12 +561,18 @@
     state.cancelRequested = false;
     state.zipInstance = typeof JSZip !== "undefined" ? new JSZip() : null;
 
+    const width = state.meta.width;
+    const height = state.meta.height;
+    const duration = state.meta.duration;
+    const fps = state.targetFps;
+    const totalFrames = Math.max(1, Math.floor(duration * fps));
+
     el.btnStartExtract.disabled = true;
     el.btnCancelExtract.classList.remove("hidden");
     el.extractStateBadge.textContent = "Extracting...";
-    el.zipInfoText.textContent = "Extracting frames in background-safe mode...";
+    el.zipInfoText.textContent = "High-speed parallel extraction running...";
+    if (el.progressEta) el.progressEta.textContent = "Est. time: calculating...";
 
-    // On mobile, automatically switch to Gallery/Progress view so user sees live progress
     if (window.innerWidth < 900) {
       switchMobileSection("panelGallery");
     }
@@ -563,155 +585,169 @@
       }
     }
 
-    const workVideo = document.createElement("video");
-    workVideo.muted = true;
-    workVideo.playsInline = true;
-    workVideo.preload = "auto";
-    workVideo.src = state.videoUrl;
+    // Use 3 parallel decoders on mobile, up to 4 on desktop for max speed without decoder exhaustion
+    const hw = navigator.hardwareConcurrency || 4;
+    const maxPool = window.innerWidth < 900 ? 3 : 4;
+    const poolSize = totalFrames < 8 ? 1 : Math.min(maxPool, Math.max(2, Math.floor(hw / 2)));
 
-    try {
-      await new Promise((resolve, reject) => {
-        workVideo.onloadeddata = resolve;
-        workVideo.onerror = () => reject(new Error("Video decode error"));
-      });
-    } catch {
-      state.isExtracting = false;
-      el.btnStartExtract.disabled = false;
-      el.btnCancelExtract.classList.add("hidden");
-      el.extractStateBadge.textContent = "Error";
-      showToast("Failed to initialize video decoder.");
-      return;
-    }
+    const results = new Array(totalFrames);
+    let completed = 0;
+    const startTimeMs = performance.now();
 
-    const width = workVideo.videoWidth;
-    const height = workVideo.videoHeight;
-    const duration = workVideo.duration;
-    const fps = state.targetFps;
-    const totalFrames = Math.max(1, Math.floor(duration * fps));
-
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: state.format === "image/png" });
-
-    if (state.worker) state.worker.terminate();
-    state.worker = createTickerWorker();
-
-    let index = 0;
-    let lastGalleryUpdate = 0;
-
-    const finishExtraction = (cancelled) => {
-      if (state.worker) {
-        state.worker.postMessage({ type: "STOP" });
-        state.worker.terminate();
-        state.worker = null;
+    const makeCanvasEncoder = () => {
+      const useOffscreen = typeof OffscreenCanvas !== "undefined";
+      const canvas = useOffscreen ? new OffscreenCanvas(width, height) : document.createElement("canvas");
+      if (!useOffscreen) {
+        canvas.width = width;
+        canvas.height = height;
       }
-      if (state.wakeLock) {
-        state.wakeLock.release().catch(() => {});
-        state.wakeLock = null;
-      }
-      workVideo.removeAttribute("src");
-      workVideo.load();
+      const ctx = canvas.getContext("2d", { alpha: state.format === "image/png" });
+      const quality = state.format === "image/png" ? undefined : state.quality;
 
-      state.isExtracting = false;
-      el.btnStartExtract.disabled = false;
-      el.btnCancelExtract.classList.add("hidden");
-
-      renderGallery();
-
-      if (cancelled) {
-        el.extractStateBadge.textContent = "Stopped";
-        el.zipInfoText.textContent = `Stopped at ${state.frames.length} frames.`;
-        if (state.frames.length > 0 && state.zipInstance) {
-          el.btnDownloadZip.disabled = false;
+      return (videoEl) => {
+        ctx.drawImage(videoEl, 0, 0, width, height);
+        if (useOffscreen && typeof canvas.convertToBlob === "function") {
+          return canvas.convertToBlob({ type: state.format, quality });
         }
-        showToast("Extraction stopped.");
-      } else {
-        el.extractStateBadge.textContent = "Complete";
-        el.zipInfoText.textContent = `${state.frames.length.toLocaleString()} frames ready in ZIP archive.`;
-        el.btnDownloadZip.disabled = state.frames.length === 0 || !state.zipInstance;
-        showToast(`Extracted ${state.frames.length.toLocaleString()} frames.`);
-        sendCompletionNotification(state.frames.length);
-      }
+        return new Promise((resolve) => canvas.toBlob((b) => resolve(b), state.format, quality));
+      };
     };
 
-    const seekToTime = (timeSec) => {
+    const createDecoderVideo = () => {
+      return new Promise((resolve, reject) => {
+        const v = document.createElement("video");
+        v.muted = true;
+        v.playsInline = true;
+        v.preload = "auto";
+        v.src = state.videoUrl;
+        const onReady = () => {
+          v.removeEventListener("loadeddata", onReady);
+          v.removeEventListener("error", onErr);
+          resolve(v);
+        };
+        const onErr = () => {
+          v.removeEventListener("loadeddata", onReady);
+          v.removeEventListener("error", onErr);
+          reject(new Error("Decoder init failed"));
+        };
+        v.addEventListener("loadeddata", onReady, { once: true });
+        v.addEventListener("error", onErr, { once: true });
+      });
+    };
+
+    const seekVideo = (v, timeSec) => {
       return new Promise((resolve) => {
         const clamped = Math.min(Math.max(0, timeSec), Math.max(0, duration - 0.0001));
-        if (Math.abs(workVideo.currentTime - clamped) < 0.0005 && workVideo.readyState >= 2) {
+        if (Math.abs(v.currentTime - clamped) < 0.0005 && v.readyState >= 2) {
           resolve();
           return;
         }
-        let done = false;
-        const safetyTimer = setTimeout(() => {
-          if (!done) {
-            done = true;
-            workVideo.removeEventListener("seeked", onSeeked);
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            v.removeEventListener("seeked", onSeeked);
             resolve();
           }
-        }, 2500);
+        }, 2000);
         const onSeeked = () => {
-          if (!done) {
-            done = true;
-            clearTimeout(safetyTimer);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
             resolve();
           }
         };
-        workVideo.addEventListener("seeked", onSeeked, { once: true });
-        workVideo.currentTime = clamped;
+        v.addEventListener("seeked", onSeeked, { once: true });
+        v.currentTime = clamped;
       });
     };
 
-    const captureFrame = () => {
-      return new Promise((resolve) => {
-        ctx.drawImage(workVideo, 0, 0, width, height);
-        const q = state.format === "image/png" ? undefined : state.quality;
-        canvas.toBlob((blob) => resolve(blob), state.format, q);
-      });
+    const runChunk = async (startIdx, endIdx) => {
+      let v;
+      try {
+        v = await createDecoderVideo();
+      } catch {
+        return;
+      }
+      const encodeFrame = makeCanvasEncoder();
+      try {
+        for (let i = startIdx; i < endIdx; i++) {
+          if (state.cancelRequested) break;
+          await seekVideo(v, i / fps);
+          if (state.cancelRequested) break;
+          const blob = await encodeFrame(v);
+          if (blob) {
+            results[i] = { name: formatFrameName(i), blob };
+          }
+          completed += 1;
+          const pct = Math.min(100, Math.round((completed / totalFrames) * 100));
+          const elapsedSec = (performance.now() - startTimeMs) / 1000;
+          let etaStr = "Est. time: calculating...";
+          if (completed >= 3 && elapsedSec > 0.15) {
+            const rate = completed / elapsedSec;
+            const remSec = (totalFrames - completed) / rate;
+            etaStr = `Est. remaining: ${formatEta(remSec)}`;
+          }
+          scheduleProgressUI(pct, completed, totalFrames, etaStr);
+        }
+      } finally {
+        v.removeAttribute("src");
+        v.load();
+      }
     };
 
-    state.worker.onmessage = async (event) => {
-      if (event.data?.type !== "TICK") return;
-      if (state.cancelRequested) {
-        finishExtraction(true);
-        return;
-      }
-      if (index >= totalFrames) {
-        finishExtraction(false);
-        return;
-      }
+    // Split frames into contiguous chunks for parallel decoders
+    const chunkSize = Math.ceil(totalFrames / poolSize);
+    const tasks = [];
+    for (let w = 0; w < poolSize; w++) {
+      const s = w * chunkSize;
+      const e = Math.min(totalFrames, s + chunkSize);
+      if (s < e) tasks.push(runChunk(s, e));
+    }
 
-      const targetTime = index / fps;
-      await seekToTime(targetTime);
-      if (state.cancelRequested) {
-        finishExtraction(true);
-        return;
-      }
+    await Promise.all(tasks);
 
-      const blob = await captureFrame();
-      if (blob) {
-        const name = formatFrameName(index);
-        const url = URL.createObjectURL(blob);
-        state.frames.push({ name, blob, url });
+    if (state.wakeLock) {
+      state.wakeLock.release().catch(() => {});
+      state.wakeLock = null;
+    }
+
+    // Build final ordered frames & ZIP entries once extraction finishes
+    for (let i = 0; i < totalFrames; i++) {
+      const item = results[i];
+      if (item && item.blob) {
+        const url = URL.createObjectURL(item.blob);
+        state.frames.push({ name: item.name, blob: item.blob, url });
         if (state.zipInstance) {
-          state.zipInstance.file(name, blob);
+          state.zipInstance.file(item.name, item.blob);
         }
       }
+    }
 
-      index += 1;
-      const pct = Math.min(100, Math.round((index / totalFrames) * 100));
-      scheduleProgressUI(pct, index, totalFrames);
+    const totalElapsed = ((performance.now() - startTimeMs) / 1000).toFixed(1);
+    state.isExtracting = false;
+    el.btnStartExtract.disabled = false;
+    el.btnCancelExtract.classList.add("hidden");
 
-      const now = performance.now();
-      if (now - lastGalleryUpdate > 500 || index === totalFrames) {
-        lastGalleryUpdate = now;
-        renderGallery();
+    // Render gallery ONLY after extraction completes
+    renderGallery(true);
+
+    if (state.cancelRequested) {
+      el.extractStateBadge.textContent = "Stopped";
+      if (el.progressEta) el.progressEta.textContent = `Stopped (${totalElapsed}s)`;
+      el.zipInfoText.textContent = `Stopped at ${state.frames.length.toLocaleString()} frames.`;
+      if (state.frames.length > 0 && state.zipInstance) {
+        el.btnDownloadZip.disabled = false;
       }
-
-      state.worker.postMessage({ type: "NEXT", delayMs: 0 });
-    };
-
-    state.worker.postMessage({ type: "START" });
+      showToast("Extraction stopped.");
+    } else {
+      el.extractStateBadge.textContent = "Complete";
+      if (el.progressEta) el.progressEta.textContent = `Completed in ${totalElapsed}s`;
+      el.zipInfoText.textContent = `${state.frames.length.toLocaleString()} frames ready in ZIP archive.`;
+      el.btnDownloadZip.disabled = state.frames.length === 0 || !state.zipInstance;
+      showToast(`Extracted ${state.frames.length.toLocaleString()} frames in ${totalElapsed}s.`);
+      sendCompletionNotification(state.frames.length);
+    }
   }
 
   // ZIP Download
@@ -1038,6 +1074,7 @@
       extractStateBadge: document.getElementById("extractStateBadge"),
       progressPct: document.getElementById("progressPct"),
       progressCount: document.getElementById("progressCount"),
+      progressEta: document.getElementById("progressEta"),
       progressFill: document.getElementById("progressFill"),
       progressTrack: document.querySelector(".progress-track"),
       zipInfoText: document.getElementById("zipInfoText"),
