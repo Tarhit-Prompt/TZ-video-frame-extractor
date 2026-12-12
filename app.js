@@ -548,12 +548,19 @@
     el.galleryGrid.appendChild(frag);
   }
 
-  // Core Frame-by-Frame Extractor (Parallel Multi-Decoder + Zero-Black-Frame Bitmap Guard + EMA ETA)
+  // Core Frame-by-Frame Extractor (MediaCodec-Safe Pool + Zero-Black-Frame Surface Guard)
   async function startExtraction() {
     if (!state.videoFile || state.isExtracting) return;
     if (!Number.isFinite(state.targetFps) || state.targetFps <= 0) {
       showToast("Please enter a valid positive FPS value.");
       return;
+    }
+
+    // Pause preview player to free hardware MediaCodec decoder slot on mobile
+    try {
+      if (el.sourceVideo && !el.sourceVideo.paused) el.sourceVideo.pause();
+    } catch {
+      // ignore
     }
 
     clearExtractedFrames();
@@ -570,7 +577,7 @@
     el.btnStartExtract.disabled = true;
     el.btnCancelExtract.classList.remove("hidden");
     el.extractStateBadge.textContent = "Extracting...";
-    el.zipInfoText.textContent = "High-speed parallel extraction running...";
+    el.zipInfoText.textContent = "High-speed extraction running...";
     if (el.progressEta) el.progressEta.textContent = "Est. time: calculating...";
 
     if (window.innerWidth < 900) {
@@ -585,9 +592,9 @@
       }
     }
 
-    const hw = navigator.hardwareConcurrency || 4;
-    const maxPool = window.innerWidth < 900 ? 3 : 4;
-    const poolSize = totalFrames < 8 ? 1 : Math.min(maxPool, Math.max(2, Math.floor(hw / 2)));
+    // Keep decoder pool within mobile hardware MediaCodec limits (2 on mobile, up to 3 on desktop)
+    const isMobile = window.innerWidth < 900;
+    const poolSize = totalFrames < 6 ? 1 : (isMobile ? 2 : 3);
 
     const results = new Array(totalFrames);
     let completed = 0;
@@ -595,7 +602,6 @@
     let lastTickMs = startTimeMs;
     let emaFrameMs = 0;
 
-    // Thumbnail dimensions to keep mobile GPU/RAM light and prevent black/white screen crashes
     const thumbW = Math.min(360, width);
     const thumbH = Math.max(1, Math.round((height / width) * thumbW));
 
@@ -605,11 +611,30 @@
         const onVis = () => {
           if (!document.hidden) {
             document.removeEventListener("visibilitychange", onVis);
-            resolve();
+            // Allow 180ms for mobile GPU SurfaceTexture to re-attach after returning from another app
+            setTimeout(() => {
+              lastTickMs = performance.now();
+              resolve();
+            }, 180);
           }
         };
         document.addEventListener("visibilitychange", onVis);
       });
+    };
+
+    const isSurfaceBlack = (tCtx) => {
+      try {
+        const data = tCtx.getImageData(0, 0, thumbW, thumbH).data;
+        const step = Math.max(4, Math.floor(data.length / (4 * 32)) * 4);
+        for (let p = 0; p < data.length; p += step) {
+          if (data[p] > 2 || data[p + 1] > 2 || data[p + 2] > 2) {
+            return false;
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
     };
 
     const makeCanvasEncoder = () => {
@@ -627,7 +652,7 @@
         tCanvas.width = thumbW;
         tCanvas.height = thumbH;
       }
-      const tCtx = tCanvas.getContext("2d", { alpha: false });
+      const tCtx = tCanvas.getContext("2d", { willReadFrequently: true, alpha: false });
 
       const toBlobSafe = (c, type, q) => {
         if (useOffscreen && typeof c.convertToBlob === "function") {
@@ -636,23 +661,27 @@
         return new Promise((resolve) => c.toBlob((b) => resolve(b), type, q));
       };
 
-      return async (videoEl) => {
-        // createImageBitmap guarantees decoded video frame; rejects if GPU surface is suspended
-        let bitmap = null;
+      return async (videoEl, allowBlack) => {
+        if (document.hidden || videoEl.readyState < 2) {
+          throw new Error("Surface suspended");
+        }
         if (typeof createImageBitmap === "function") {
-          bitmap = await createImageBitmap(videoEl);
+          const bitmap = await createImageBitmap(videoEl);
           ctx.drawImage(bitmap, 0, 0, width, height);
           tCtx.drawImage(bitmap, 0, 0, thumbW, thumbH);
           bitmap.close();
         } else {
-          if (videoEl.readyState < 2) throw new Error("Frame not ready");
           ctx.drawImage(videoEl, 0, 0, width, height);
           tCtx.drawImage(videoEl, 0, 0, thumbW, thumbH);
         }
 
+        if (!allowBlack && isSurfaceBlack(tCtx)) {
+          throw new Error("Blank GPU surface detected");
+        }
+
         const [blob, thumbBlob] = await Promise.all([
           toBlobSafe(canvas, state.format, quality),
-          toBlobSafe(tCanvas, "image/jpeg", 0.75),
+          toBlobSafe(tCanvas, "image/jpeg", 0.78),
         ]);
         return { blob, thumbBlob };
       };
@@ -680,10 +709,10 @@
       });
     };
 
-    const seekVideo = (v, timeSec) => {
+    const seekVideo = (v, timeSec, forceSeek = false) => {
       return new Promise((resolve) => {
         const clamped = Math.min(Math.max(0, timeSec), Math.max(0, duration - 0.0001));
-        if (Math.abs(v.currentTime - clamped) < 0.0005 && v.readyState >= 2) {
+        if (!forceSeek && Math.abs(v.currentTime - clamped) < 0.0005 && v.readyState >= 2) {
           resolve();
           return;
         }
@@ -720,18 +749,24 @@
           if (state.cancelRequested) break;
 
           let captured = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
+          for (let attempt = 0; attempt < 4; attempt++) {
             if (state.cancelRequested) break;
-            await seekVideo(v, i / fps);
+            if (document.hidden) {
+              if (el.progressEta) el.progressEta.textContent = "Paused in background — returns on focus";
+              await waitUntilVisible();
+            }
+            if (state.cancelRequested) break;
+
+            const forceReSeek = attempt > 0;
+            await seekVideo(v, i / fps, forceReSeek);
+            if (document.hidden) continue;
+
             try {
-              captured = await encodeFrame(v);
+              // Allow pure black only on final attempt if video frame itself is genuinely black
+              captured = await encodeFrame(v, attempt === 3);
               if (captured && captured.blob) break;
             } catch {
-              // If browser suspended GPU decoding while minimized, wait until visible and retry
-              if (document.hidden) {
-                if (el.progressEta) el.progressEta.textContent = "Paused in background — resuming on return";
-                await waitUntilVisible();
-              }
+              await new Promise((r) => setTimeout(r, 90));
             }
           }
 
@@ -749,7 +784,6 @@
           const now = performance.now();
           const dt = now - lastTickMs;
           lastTickMs = now;
-          // Ignore long backgrounded gaps from EMA calculation so ETA stays accurate
           if (dt > 0 && dt < 2500) {
             emaFrameMs = emaFrameMs === 0 ? dt : emaFrameMs * 0.85 + dt * 0.15;
           }
